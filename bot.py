@@ -1,14 +1,15 @@
 import os
 import re
+import html
 import json
 import asyncio
 import logging
 import aiohttp
 from aiohttp import web
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
-# Log ayarları
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -18,13 +19,26 @@ logging.basicConfig(
 TOKEN = os.getenv("BOT_TOKEN")
 MY_CHAT_ID = int(os.getenv("MY_CHAT_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
-CHECK_INTERVAL = 180  # 3 dakikada bir kontrol (180 saniye)
+CHECK_INTERVAL = 180      # 3 dakikada bir kontrol
+CONFIRMATIONS = 2         # Bildirim için üst üste kaç kez AÇIK görülmeli (yanlış alarmı önler)
 DATA_FILE = "tracked_accounts.json"
+
+# Durumlar
+ACTIVE = "active"     # Hesap kesin olarak açık
+BANNED = "banned"     # Hesap kesin olarak kapalı / yok
+UNKNOWN = "unknown"   # Belirlenemedi (login duvarı, rate limit, ağ hatası vb.)
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
 tracked_accounts = {
     "instagram": set(),
     "tiktok": set(),
 }
+# (platform, username) -> üst üste AÇIK görülme sayısı
+active_streak: dict = {}
 
 
 def load_tracked_accounts() -> None:
@@ -57,280 +71,333 @@ def save_tracked_accounts() -> None:
         logging.error(f"Takip listesi kaydedilemedi: {e}")
 
 
-# --- INSTAGRAM KESİN DOĞRULAMA ---
-async def check_instagram_active(session: aiohttp.ClientSession, username: str) -> bool:
+# --- INSTAGRAM ---
+async def check_instagram(session: aiohttp.ClientSession, username: str) -> str:
     username = username.strip().lstrip("@").lower()
 
-    # 1. Yöntem: Instagram Web Profile Info uç noktası
+    # 1. Yöntem: web_profile_info API
     api_url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
     api_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "User-Agent": UA,
         "X-IG-App-ID": "936619743392459",
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": f"https://www.instagram.com/{username}/",
     }
-
     try:
         async with session.get(api_url, headers=api_headers, allow_redirects=False) as resp:
             if resp.status == 404:
-                logging.info(f"[IG @{username}] API 404 -> Kapalı/Yok")
-                return False
-
+                logging.info(f"[IG @{username}] API 404 -> KAPALI")
+                return BANNED
             if resp.status == 200:
-                text = await resp.text()
                 try:
-                    payload = json.loads(text)
-                    user_data = (payload.get("data") or {}).get("user")
-                    if isinstance(user_data, dict) and user_data.get("id"):
-                        found_user = str(user_data.get("username", "")).lower()
-                        if found_user == username:
-                            logging.info(f"[IG @{username}] API doğrulandı -> AÇIK (id={user_data.get('id')})")
-                            return True
-                    if payload.get("data") is not None and user_data is None:
-                        logging.info(f"[IG @{username}] API user=null -> Kapalı")
-                        return False
+                    payload = json.loads(await resp.text())
                 except json.JSONDecodeError:
-                    pass
+                    payload = None
+                if isinstance(payload, dict):
+                    data = payload.get("data")
+                    user = data.get("user") if isinstance(data, dict) else None
+                    if isinstance(user, dict) and user.get("id"):
+                        if str(user.get("username", "")).lower() == username:
+                            logging.info(f"[IG @{username}] API -> AÇIK")
+                            return ACTIVE
+                    elif isinstance(data, dict) and "user" in data and user is None:
+                        logging.info(f"[IG @{username}] API user=null -> KAPALI")
+                        return BANNED
+            else:
+                logging.info(f"[IG @{username}] API status={resp.status} (belirsiz), HTML'e geçiliyor")
     except Exception as e:
-        logging.warning(f"[IG @{username}] API kontrol hatası: {e}")
+        logging.warning(f"[IG @{username}] API hatası: {e}")
 
-    # 2. Yöntem (Yedek): Profil HTML sayfasındaki Meta Etiketleri ve Başlık kontrolü
+    # 2. Yöntem (yedek): HTML sayfası
     page_url = f"https://www.instagram.com/{username}/"
     page_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-
     try:
         async with session.get(page_url, headers=page_headers, allow_redirects=True) as resp:
             final_url = str(resp.url).lower()
+            if resp.status == 404:
+                logging.info(f"[IG @{username}] HTML 404 -> KAPALI")
+                return BANNED
             if resp.status != 200 or "/accounts/login" in final_url or "/challenge/" in final_url:
-                logging.info(f"[IG @{username}] HTML status={resp.status}, url={final_url} -> Kapalı veya Login duvarı")
-                return False
+                logging.info(f"[IG @{username}] HTML status={resp.status} url={final_url} -> BELİRSİZ")
+                return UNKNOWN
 
-            html = await resp.text()
-            html_lower = html.lower()
+            page = await resp.text()
+            page_lower = page.lower()
+
+            # Açık profilin og:title değeri: "Ad (@kullanici) • Instagram ..."
+            m = re.search(
+                r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']*)["\']',
+                page,
+                re.IGNORECASE,
+            )
+            og_title = html.unescape(m.group(1)).lower() if m else ""
+            if f"(@{username})" in og_title:
+                logging.info(f"[IG @{username}] og:title doğrulandı -> AÇIK")
+                return ACTIVE
 
             error_phrases = [
                 "sorry, this page isn't available",
                 "the link you followed may be broken",
                 "bu sayfaya ulaşılamıyor",
                 "girdiğiniz bağlantı bozuk",
-                "user not found",
             ]
-            if any(p in html_lower for p in error_phrases):
-                logging.info(f"[IG @{username}] HTML hata mesajı yakalandı -> Kapalı")
-                return False
+            if any(p in page_lower for p in error_phrases):
+                logging.info(f"[IG @{username}] Hata sayfası -> KAPALI")
+                return BANNED
 
-            # Açık profillerde <title> veya og:title mutlaka "(@username)" veya "on Instagram" içerir.
-            # Kapalı profillerde <title> sadece "Instagram" olur.
-            title_match = re.search(r"<title>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-            title_text = title_match.group(1).strip().lower() if title_match else ""
-
-            has_og_desc = 'property="og:description"' in html_lower or "property='og:description'" in html_lower
-            has_user_in_title = (f"@{username}" in title_text) or (username in title_text and "instagram" in title_text and title_text != "instagram")
-
-            if has_user_in_title and has_og_desc:
-                logging.info(f"[IG @{username}] HTML Title + OG Meta doğrulandı -> AÇIK")
-                return True
-
-            logging.info(f"[IG @{username}] Kesin profil izi yok (title='{title_text[:50]}') -> Beklemede")
-            return False
+            logging.info(f"[IG @{username}] Kesin sonuç yok -> BELİRSİZ")
+            return UNKNOWN
     except Exception as e:
-        logging.error(f"[IG @{username}] HTML kontrol hatası: {e}")
-        return False
+        logging.error(f"[IG @{username}] HTML hatası: {e}")
+        return UNKNOWN
 
 
-# --- TIKTOK KESİN DOĞRULAMA ---
-async def check_tiktok_active(session: aiohttp.ClientSession, username: str) -> bool:
+# --- TIKTOK ---
+async def check_tiktok(session: aiohttp.ClientSession, username: str) -> str:
     username = username.strip().lstrip("@").lower()
     url = f"https://www.tiktok.com/@{username}"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-
     try:
         async with session.get(url, headers=headers, allow_redirects=True) as resp:
+            if resp.status == 404:
+                logging.info(f"[TT @{username}] HTTP 404 -> KAPALI")
+                return BANNED
             if resp.status != 200:
-                logging.info(f"[TT @{username}] HTTP {resp.status} -> Kapalı")
-                return False
+                logging.info(f"[TT @{username}] HTTP {resp.status} -> BELİRSİZ")
+                return UNKNOWN
 
-            html = await resp.text()
-            html_lower = html.lower()
+            page = await resp.text()
+            m = re.search(
+                r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+                page,
+                re.DOTALL,
+            )
+            if not m:
+                logging.info(f"[TT @{username}] Veri bloğu yok (bot koruması olabilir) -> BELİRSİZ")
+                return UNKNOWN
 
-            error_phrases = [
-                "couldn't find this account",
-                "account suspended",
-                "kullanıcı bulunamadı",
-                "hesap askıya alındı",
-                "this account is banned",
-                '"statuscode":10202',  # TikTok user doesn't exist kodu
-                '"statuscode":10221',  # TikTok user banned/suspended kodu
-            ]
-            if any(p in html_lower for p in error_phrases):
-                logging.info(f"[TT @{username}] Hata kodu/metni yakalandı -> Kapalı")
-                return False
+            try:
+                data = json.loads(m.group(1))
+                detail = data["__DEFAULT_SCOPE__"]["webapp.user-detail"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                logging.info(f"[TT @{username}] Veri okunamadı -> BELİRSİZ")
+                return UNKNOWN
 
-            # Açık TikTok hesaplarında JSON state içinde uniqueId ve kullanıcı id'si yer alır
-            has_unique_id = f'"uniqueid":"{username}"' in html_lower
-            has_user_id = '"userinfo":{"user":{"id":"' in html_lower.replace(" ", "")
+            status_code = detail.get("statusCode")
+            user = (detail.get("userInfo") or {}).get("user") or {}
 
-            if has_unique_id and has_user_id:
-                logging.info(f"[TT @{username}] JSON userInfo doğrulandı -> AÇIK")
-                return True
+            if status_code == 0 and str(user.get("uniqueId", "")).lower() == username:
+                logging.info(f"[TT @{username}] statusCode=0 -> AÇIK")
+                return ACTIVE
+            if status_code == 10222:  # Gizli (private) hesap = hesap mevcut
+                logging.info(f"[TT @{username}] statusCode=10222 (gizli hesap) -> AÇIK")
+                return ACTIVE
+            if status_code in (10202, 10221):  # bulunamadı / yasaklı
+                logging.info(f"[TT @{username}] statusCode={status_code} -> KAPALI")
+                return BANNED
 
-            logging.info(f"[TT @{username}] Kesin profil verisi bulunamadı -> Beklemede")
-            return False
+            logging.info(f"[TT @{username}] statusCode={status_code} -> BELİRSİZ")
+            return UNKNOWN
     except Exception as e:
-        logging.error(f"[TT @{username}] Kontrol hatası: {e}")
-        return False
+        logging.error(f"[TT @{username}] Hata: {e}")
+        return UNKNOWN
 
 
-async def is_account_active(platform: str, username: str) -> bool:
-    timeout = aiohttp.ClientTimeout(total=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        if platform == "instagram":
-            return await check_instagram_active(session, username)
-        elif platform == "tiktok":
-            return await check_tiktok_active(session, username)
-        return False
+async def get_status(session: aiohttp.ClientSession, platform: str, username: str) -> str:
+    if platform == "instagram":
+        return await check_instagram(session, username)
+    if platform == "tiktok":
+        return await check_tiktok(session, username)
+    return UNKNOWN
 
 
-# --- ARKA PLAN DÖNGÜSÜ (3 DAKİKADA BİR) ---
+STATUS_TEXT = {
+    ACTIVE: "🟢 AÇIK (aktif)",
+    BANNED: "🔴 KAPALI / yasaklı",
+    UNKNOWN: "🟡 Belirlenemedi (platform engellemiş olabilir)",
+}
+
+
+# --- ARKA PLAN DÖNGÜSÜ ---
 async def monitor_accounts(app) -> None:
-    # Bot başladıktan 10 saniye sonra ilk kontrolü yap, ardından her 3 dakikada bir tekrar et
     await asyncio.sleep(10)
 
+    timeout = aiohttp.ClientTimeout(total=20)
     while True:
-        for platform in list(tracked_accounts.keys()):
-            for username in list(tracked_accounts[platform]):
-                try:
-                    active = await is_account_active(platform, username)
-                    if active:
-                        msg = (
-                            f"🎉 **MÜJDE! HESAP AÇILDI** 🎉\n\n"
-                            f"Platform: **{platform.upper()}**\n"
-                            f"Kullanıcı Adı: `@{username}`\n\n"
-                            f"Hesap tekrar aktif duruma geldi!"
-                        )
-                        await app.bot.send_message(
-                            chat_id=MY_CHAT_ID,
-                            text=msg,
-                            parse_mode="Markdown",
-                        )
-                        tracked_accounts[platform].discard(username)
-                        save_tracked_accounts()
-                except Exception as e:
-                    logging.error(f"Döngü hatası ({platform} @{username}): {e}")
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for platform in list(tracked_accounts.keys()):
+                for username in list(tracked_accounts[platform]):
+                    key = (platform, username)
+                    try:
+                        status = await get_status(session, platform, username)
 
-                # Platformları ardışık isteklerle boğmamak için hesaplar arası kısa bekleme
-                await asyncio.sleep(2)
+                        if status == ACTIVE:
+                            active_streak[key] = active_streak.get(key, 0) + 1
+                        elif status == BANNED:
+                            active_streak[key] = 0
+                        # UNKNOWN: sayacı değiştirme
+
+                        if active_streak.get(key, 0) >= CONFIRMATIONS:
+                            msg = (
+                                "🎉 <b>MÜJDE! HESAP AÇILDI</b> 🎉\n\n"
+                                f"Platform: <b>{html.escape(platform.upper())}</b>\n"
+                                f"Kullanıcı Adı: <code>@{html.escape(username)}</code>\n\n"
+                                "Hesap tekrar aktif duruma geldi!"
+                            )
+                            # Gönderim başarısız olursa hesap listeden SİLİNMEZ, tekrar denenir
+                            await app.bot.send_message(
+                                chat_id=MY_CHAT_ID,
+                                text=msg,
+                                parse_mode=ParseMode.HTML,
+                            )
+                            logging.info(f"Bildirim gönderildi: {platform} @{username}")
+                            tracked_accounts[platform].discard(username)
+                            active_streak.pop(key, None)
+                            save_tracked_accounts()
+                    except Exception as e:
+                        logging.error(f"Döngü hatası ({platform} @{username}): {e}")
+
+                    await asyncio.sleep(2)
 
         await asyncio.sleep(CHECK_INTERVAL)
 
 
 # --- TELEGRAM KOMUTLARI ---
+def is_owner(update: Update) -> bool:
+    return update.effective_user is not None and update.effective_user.id == MY_CHAT_ID
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user.id != MY_CHAT_ID:
+    if not is_owner(update):
         await update.message.reply_text("⛔ Bu bot özeldir, sadece sahibi kullanabilir.")
         return
 
     await update.message.reply_text(
-        "👋 **Yasaklı Hesap Takip Botuna Hoş Geldiniz!**\n\n"
-        "⏱️ Kontroller otomatik olarak **3 dakikada bir** yapılır.\n\n"
+        "👋 <b>Yasaklı Hesap Takip Botuna Hoş Geldiniz!</b>\n\n"
+        "⏱️ Kontroller otomatik olarak <b>3 dakikada bir</b> yapılır. "
+        "Hesap açıldığında size bildirim gelir.\n\n"
         "Komutlar:\n"
-        "`/ekle instagram kullanıcı_adı` - IG hesabı takibe alır.\n"
-        "`/ekle tiktok kullanıcı_adı` - TikTok hesabı takibe alır.\n"
-        "`/sil instagram kullanıcı_adı` - Hesabı takipten çıkarır.\n"
-        "`/liste` - Takip edilen hesapları gösterir.",
-        parse_mode="Markdown",
+        "<code>/ekle instagram kullanıcı_adı</code> - Hesabı takibe alır.\n"
+        "<code>/ekle tiktok kullanıcı_adı</code> - Hesabı takibe alır.\n"
+        "<code>/sil instagram kullanıcı_adı</code> - Hesabı takipten çıkarır.\n"
+        "<code>/kontrol instagram kullanıcı_adı</code> - Anlık durum sorgular.\n"
+        "<code>/liste</code> - Takip edilen hesapları gösterir.",
+        parse_mode=ParseMode.HTML,
     )
 
 
-async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user.id != MY_CHAT_ID:
-        return
-
+def parse_args(context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
-        await update.message.reply_text(
-            "Kullanım: `/ekle instagram kullanıcı_adı`",
-            parse_mode="Markdown",
-        )
-        return
-
+        return None, None
     platform = context.args[0].lower().strip()
     username = context.args[1].replace("@", "").strip().lower()
-
     if platform not in ("instagram", "tiktok") or not username:
+        return None, None
+    return platform, username
+
+
+async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+
+    platform, username = parse_args(context)
+    if not platform:
         await update.message.reply_text(
-            "Lütfen platform olarak sadece `instagram` veya `tiktok` ve geçerli kullanıcı adı belirtin.",
-            parse_mode="Markdown",
+            "Kullanım: <code>/ekle instagram kullanıcı_adı</code> veya "
+            "<code>/ekle tiktok kullanıcı_adı</code>",
+            parse_mode=ParseMode.HTML,
         )
         return
 
     tracked_accounts[platform].add(username)
+    active_streak.pop((platform, username), None)
     save_tracked_accounts()
+
+    # Şu anki durumu da göster
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            status = await get_status(session, platform, username)
+        status_line = STATUS_TEXT[status]
+    except Exception:
+        status_line = STATUS_TEXT[UNKNOWN]
+
+    extra = ""
+    if status == ACTIVE:
+        extra = "\n\n⚠️ Hesap şu an zaten açık görünüyor; kısa süre içinde 'açıldı' bildirimi gelecek."
+
     await update.message.reply_text(
-        f"✅ **{platform.capitalize()}** hesabı `@{username}` takip listesine eklendi. (3 dakikada bir kontrol edilecek)",
-        parse_mode="Markdown",
+        f"✅ <b>{html.escape(platform.capitalize())}</b> hesabı <code>@{html.escape(username)}</code> "
+        f"takip listesine eklendi.\nŞu anki durum: {status_line}{extra}",
+        parse_mode=ParseMode.HTML,
     )
 
 
 async def remove_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user.id != MY_CHAT_ID:
+    if not is_owner(update):
         return
 
-    if len(context.args) < 2:
+    platform, username = parse_args(context)
+    if not platform:
         await update.message.reply_text(
-            "Kullanım: `/sil instagram kullanıcı_adı`",
-            parse_mode="Markdown",
-        )
-        return
-
-    platform = context.args[0].lower().strip()
-    username = context.args[1].replace("@", "").strip().lower()
-
-    if platform not in ("instagram", "tiktok"):
-        await update.message.reply_text(
-            "Lütfen platform olarak sadece `instagram` veya `tiktok` belirtin.",
-            parse_mode="Markdown",
+            "Kullanım: <code>/sil instagram kullanıcı_adı</code>",
+            parse_mode=ParseMode.HTML,
         )
         return
 
     tracked_accounts[platform].discard(username)
+    active_streak.pop((platform, username), None)
     save_tracked_accounts()
     await update.message.reply_text(
-        f"🗑️ **{platform.capitalize()}** hesabı `@{username}` takip listesinden çıkarıldı.",
-        parse_mode="Markdown",
+        f"🗑️ <b>{html.escape(platform.capitalize())}</b> hesabı <code>@{html.escape(username)}</code> "
+        "takip listesinden çıkarıldı.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def check_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+
+    platform, username = parse_args(context)
+    if not platform:
+        await update.message.reply_text(
+            "Kullanım: <code>/kontrol instagram kullanıcı_adı</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        status = await get_status(session, platform, username)
+    await update.message.reply_text(
+        f"🔎 <b>{html.escape(platform.capitalize())}</b> <code>@{html.escape(username)}</code>\n"
+        f"Durum: {STATUS_TEXT[status]}",
+        parse_mode=ParseMode.HTML,
     )
 
 
 async def list_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user.id != MY_CHAT_ID:
+    if not is_owner(update):
         return
 
-    ig_list = (
-        ", ".join(sorted(tracked_accounts["instagram"]))
-        if tracked_accounts["instagram"]
-        else "Yok"
-    )
-    tt_list = (
-        ", ".join(sorted(tracked_accounts["tiktok"]))
-        if tracked_accounts["tiktok"]
-        else "Yok"
-    )
+    ig_list = ", ".join(sorted(tracked_accounts["instagram"])) or "Yok"
+    tt_list = ", ".join(sorted(tracked_accounts["tiktok"])) or "Yok"
 
     msg = (
-        "📋 **Takip Edilen Yasaklı Hesaplar (3 Dk Periyot):**\n\n"
-        f"📸 **Instagram:** {ig_list}\n"
-        f"🎵 **TikTok:** {tt_list}"
+        "📋 <b>Takip Edilen Yasaklı Hesaplar (3 Dk Periyot):</b>\n\n"
+        f"📸 <b>Instagram:</b> {html.escape(ig_list)}\n"
+        f"🎵 <b>TikTok:</b> {html.escape(tt_list)}"
     )
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
 # --- UPTIMEROBOT WEB SUNUCUSU ---
@@ -358,6 +425,7 @@ async def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ekle", add_account))
     application.add_handler(CommandHandler("sil", remove_account))
+    application.add_handler(CommandHandler("kontrol", check_now))
     application.add_handler(CommandHandler("liste", list_accounts))
 
     await application.initialize()
