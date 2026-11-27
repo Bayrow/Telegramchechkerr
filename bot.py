@@ -1,4 +1,5 @@
 import os
+import json
 import asyncio
 import logging
 import aiohttp
@@ -9,11 +10,12 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 # Log ayarları
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 
-# --- AYARLAR ---
+# --- AYARLAR (Render Environment Variables üzerinden güvenle okunur) ---
 TOKEN = os.getenv("BOT_TOKEN")
 MY_CHAT_ID = int(os.getenv("MY_CHAT_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
 CHECK_INTERVAL = 600   # 10 dakikada bir kontrol
+DATA_FILE = "tracked_accounts.json"
 
 # Takip edilecek hesaplar kümesi
 tracked_accounts = {
@@ -21,13 +23,40 @@ tracked_accounts = {
     "tiktok": set()
 }
 
+
+def load_tracked_accounts() -> None:
+    if not os.path.exists(DATA_FILE):
+        return
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for platform in ("instagram", "tiktok"):
+            items = data.get(platform, [])
+            if isinstance(items, list):
+                tracked_accounts[platform] = {str(u).strip().lstrip("@") for u in items if str(u).strip()}
+    except Exception as e:
+        logging.error(f"Takip listesi okunamadı: {e}")
+
+
+def save_tracked_accounts() -> None:
+    try:
+        payload = {
+            "instagram": sorted(tracked_accounts["instagram"]),
+            "tiktok": sorted(tracked_accounts["tiktok"])
+        }
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.error(f"Takip listesi kaydedilemedi: {e}")
+
+
 # --- PROFIL DURUMU KONTROL ETME ---
 async def is_account_active(platform: str, username: str) -> bool:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9"
+        "Accept-Language": "en-US,en;q=0.9,tr;q=0.8"
     }
-    
+
     if platform == "instagram":
         url = f"https://www.instagram.com/{username}/"
     elif platform == "tiktok":
@@ -37,13 +66,13 @@ async def is_account_active(platform: str, username: str) -> bool:
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, allow_redirects=True, timeout=10) as response:
+            async with session.get(url, headers=headers, allow_redirects=True, timeout=15) as response:
                 if response.status != 200:
                     return False
-                
+
                 html = await response.text()
                 html_lower = html.lower()
-                
+
                 if platform == "instagram":
                     error_phrases = [
                         "sorry, this page isn't available",
@@ -56,15 +85,14 @@ async def is_account_active(platform: str, username: str) -> bool:
                         "kapatıldı",
                         "bulunamadı"
                     ]
-                    for phrase in error_phrases:
-                        if phrase in html_lower:
-                            return False
-                    
-                    if "log in" in html_lower and "sign up" in html_lower and f"@{username}" not in html_lower:
+                    if any(phrase in html_lower for phrase in error_phrases):
+                        return False
+
+                    if "log in" in html_lower and "sign up" in html_lower and username.lower() not in html_lower:
                         return False
 
                     return True
-                    
+
                 elif platform == "tiktok":
                     error_phrases = [
                         "couldn't find this account",
@@ -72,32 +100,40 @@ async def is_account_active(platform: str, username: str) -> bool:
                         "kullanıcı bulunamadı",
                         "hesap askıya alındı"
                     ]
-                    for phrase in error_phrases:
-                        if phrase in html_lower:
-                            return False
+                    if any(phrase in html_lower for phrase in error_phrases):
+                        return False
+
                     return True
-                    
+
                 return False
     except Exception as e:
         logging.error(f"Hata oluştu ({platform} - {username}): {e}")
         return False
 
+
 # --- ARKA PLAN DÖNGÜSÜ ---
-async def monitor_accounts(app):
+async def monitor_accounts(app) -> None:
     while True:
         await asyncio.sleep(CHECK_INTERVAL)
-        
+
         for platform in list(tracked_accounts.keys()):
             for username in list(tracked_accounts[platform]):
                 active = await is_account_active(platform, username)
-                
-                if active:
-                    msg = f"🎉 **MÜJDE! HESAP AÇILDI** 🎉\n\nPlatform: **{platform.upper()}**\nKullanıcı Adı: `@{username}`\n\nHesap tekrar aktif duruma geldi!"
-                    await app.bot.send_message(chat_id=MY_CHAT_ID, text=msg, parse_mode="Markdown")
-                    tracked_accounts[platform].remove(username)
 
-# --- TELEGRAM KOMUTLARI ---
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+                if active:
+                    msg = (
+                        f"🎉 **MÜJDE! HESAP AÇILDI** 🎉\n\n"
+                        f"Platform: **{platform.upper()}**\n"
+                        f"Kullanıcı Adı: `@{username}`\n\n"
+                        f"Hesap tekrar aktif duruma geldi!"
+                    )
+                    await app.bot.send_message(chat_id=MY_CHAT_ID, text=msg, parse_mode="Markdown")
+                    tracked_accounts[platform].discard(username)
+                    save_tracked_accounts()
+
+
+# --- TELEGRAM KOMUTLARI (ID KONTROLLÜ) ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != MY_CHAT_ID:
         await update.message.reply_text("⛔ Bu bot özeldir, sadece sahibi kullanabilir.")
         return
@@ -107,10 +143,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Komutlar:\n"
         "`/ekle instagram kullanıcı_adı` - IG hesabı takibe alır.\n"
         "`/ekle tiktok kullanıcı_adı` - TikTok hesabı takibe alır.\n"
-        "`/liste` - Takip edilen hesapları gösterir."
+        "`/sil instagram kullanıcı_adı` - Hesabı takipten çıkarır.\n"
+        "`/liste` - Takip edilen hesapları gösterir.",
+        parse_mode="Markdown"
     )
 
-async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != MY_CHAT_ID:
         return
 
@@ -118,34 +157,65 @@ async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Kullanım: `/ekle instagram kullanıcı_adı`", parse_mode="Markdown")
         return
 
-    platform = context.args[0].lower()
+    platform = context.args[0].lower().strip()
     username = context.args[1].replace("@", "").strip()
 
-    if platform not in ["instagram", "tiktok"]:
-        await update.message.reply_text("Lütfen platform olarak sadece `instagram` veya `tiktok` belirtin.")
+    if platform not in ("instagram", "tiktok") or not username:
+        await update.message.reply_text("Lütfen platform olarak sadece `instagram` veya `tiktok` ve geçerli kullanıcı adı belirtin.", parse_mode="Markdown")
         return
 
     tracked_accounts[platform].add(username)
+    save_tracked_accounts()
     await update.message.reply_text(f"✅ **{platform.capitalize()}** hesabı `@{username}` takip listesine eklendi.", parse_mode="Markdown")
 
-async def list_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def remove_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != MY_CHAT_ID:
         return
 
-    msg = "📋 **Takip Edilen Yasaklı Hesaplar:**\n\n"
-    msg += f"📸 **Instagram:** {', '.join(tracked_accounts['instagram']) if tracked_accounts['instagram'] else 'Yok'}\n"
-    msg += f"🎵 **TikTok:** {', '.join(tracked_accounts['tiktok']) if tracked_accounts['tiktok'] else 'Yok'}"
+    if len(context.args) < 2:
+        await update.message.reply_text("Kullanım: `/sil instagram kullanıcı_adı`", parse_mode="Markdown")
+        return
+
+    platform = context.args[0].lower().strip()
+    username = context.args[1].replace("@", "").strip()
+
+    if platform not in ("instagram", "tiktok"):
+        await update.message.reply_text("Lütfen platform olarak sadece `instagram` veya `tiktok` belirtin.", parse_mode="Markdown")
+        return
+
+    tracked_accounts[platform].discard(username)
+    save_tracked_accounts()
+    await update.message.reply_text(f"🗑️ **{platform.capitalize()}** hesabı `@{username}` takip listesinden çıkarıldı.", parse_mode="Markdown")
+
+
+async def list_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != MY_CHAT_ID:
+        return
+
+    ig_list = ", ".join(sorted(tracked_accounts["instagram"])) if tracked_accounts["instagram"] else "Yok"
+    tt_list = ", ".join(sorted(tracked_accounts["tiktok"])) if tracked_accounts["tiktok"] else "Yok"
+
+    msg = (
+        "📋 **Takip Edilen Yasaklı Hesaplar:**\n\n"
+        f"📸 **Instagram:** {ig_list}\n"
+        f"🎵 **TikTok:** {tt_list}"
+    )
     await update.message.reply_text(msg, parse_mode="Markdown")
+
 
 # --- UPTIMEROBOT WEB SUNUCUSU ---
 async def handle_ping(request):
     return web.Response(text="Telegram Bot is active and running!")
 
-# --- ANA DÖNGÜ ---
-async def main():
+
+# --- ANA ÇALIŞTIRMA ---
+async def main() -> None:
     if not TOKEN or not MY_CHAT_ID:
         logging.error("HATA: BOT_TOKEN veya MY_CHAT_ID çevre değişkenleri eksik!")
         return
+
+    load_tracked_accounts()
 
     web_app = web.Application()
     web_app.router.add_get("/", handle_ping)
@@ -158,14 +228,22 @@ async def main():
     application = ApplicationBuilder().token(TOKEN).build()
     application.add_handler(CommandHandler('start', start))
     application.add_handler(CommandHandler('ekle', add_account))
+    application.add_handler(CommandHandler('sil', remove_account))
     application.add_handler(CommandHandler('liste', list_accounts))
 
     await application.initialize()
     await application.start()
     await application.updater.start_polling()
-    logging.info("Telegram botu çalışıyor...")
+    logging.info("Bot çalışıyor...")
 
-    await monitor_accounts(application)
+    try:
+        await monitor_accounts(application)
+    finally:
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+        await runner.cleanup()
+
 
 if __name__ == '__main__':
     asyncio.run(main())
