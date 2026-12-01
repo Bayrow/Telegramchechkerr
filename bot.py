@@ -30,7 +30,9 @@ TOKEN = os.getenv("BOT_TOKEN")
 MY_CHAT_ID = int(os.getenv("MY_CHAT_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
 CHECK_INTERVAL = 180        # 3 dakikada bir kontrol
-CONFIRMATIONS = 2           # Bildirim için üst üste kaç kez AÇIK görülmeli
+CONFIRMATIONS = 2           # Açılma bildirimi için üst üste kaç kez AÇIK görülmeli
+BAN_CONFIRMATIONS = 2       # Ban bildirimi için üst üste kaç kez KAPALI görülmeli
+AUTO_TRACK_AFTER_BAN = True # Ban tespit edilince hesap otomatik 'açılış takibine' alınsın mı?
 MAX_PROXY_TRIES = 3         # Bir kontrol için en fazla kaç farklı proxy denensin
 DATA_FILE = "tracked_accounts.json"
 PROXY_FILE = "proxies.json"
@@ -49,8 +51,10 @@ UA = (
 
 ALLOWED_SCHEMES = ("http", "https", "socks4", "socks5", "socks5h")
 
-tracked_accounts = {"instagram": set(), "tiktok": set()}
+tracked_accounts = {"instagram": set(), "tiktok": set()}   # Banlı hesaplar: açılınca haber ver
+ban_watch = {"instagram": set(), "tiktok": set()}          # Açık hesaplar: banlanınca haber ver
 active_streak: dict = {}
+ban_streak: dict = {}
 
 proxy_list: list = []          # normalize edilmiş proxy URL'leri
 proxy_stats: dict = {}         # proxy -> {"ok": int, "fail": int}
@@ -74,6 +78,16 @@ def load_tracked_accounts() -> None:
                     for u in items
                     if str(u).strip()
                 }
+        watch = data.get("ban_watch", {})
+        if isinstance(watch, dict):
+            for platform in ("instagram", "tiktok"):
+                items = watch.get(platform, [])
+                if isinstance(items, list):
+                    ban_watch[platform] = {
+                        str(u).strip().lstrip("@").lower()
+                        for u in items
+                        if str(u).strip()
+                    }
     except Exception as e:
         logging.error(f"Takip listesi okunamadı: {e}")
 
@@ -83,6 +97,10 @@ def save_tracked_accounts() -> None:
         payload = {
             "instagram": sorted(tracked_accounts["instagram"]),
             "tiktok": sorted(tracked_accounts["tiktok"]),
+            "ban_watch": {
+                "instagram": sorted(ban_watch["instagram"]),
+                "tiktok": sorted(ban_watch["tiktok"]),
+            },
         }
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -463,31 +481,61 @@ async def monitor_accounts(app) -> None:
     await asyncio.sleep(10)
 
     while True:
-        for platform in list(tracked_accounts.keys()):
-            for username in list(tracked_accounts[platform]):
+        for platform in ("instagram", "tiktok"):
+            usernames = set(tracked_accounts[platform]) | set(ban_watch[platform])
+            for username in sorted(usernames):
                 key = (platform, username)
                 try:
                     status = await check_with_rotation(platform, username)
 
-                    if status == ACTIVE:
-                        active_streak[key] = active_streak.get(key, 0) + 1
-                    elif status == BANNED:
-                        active_streak[key] = 0
+                    # --- 1) AÇILMA TAKİBİ (banlı hesap tekrar açıldı mı?) ---
+                    if username in tracked_accounts[platform]:
+                        if status == ACTIVE:
+                            active_streak[key] = active_streak.get(key, 0) + 1
+                        elif status == BANNED:
+                            active_streak[key] = 0
 
-                    if active_streak.get(key, 0) >= CONFIRMATIONS:
-                        msg = (
-                            "🎉 <b>MÜJDE! HESAP AÇILDI</b> 🎉\n\n"
-                            f"Platform: <b>{html.escape(platform.upper())}</b>\n"
-                            f"Kullanıcı Adı: <code>@{html.escape(username)}</code>\n\n"
-                            "Hesap tekrar aktif duruma geldi!"
-                        )
-                        await app.bot.send_message(
-                            chat_id=MY_CHAT_ID, text=msg, parse_mode=ParseMode.HTML
-                        )
-                        logging.info(f"Bildirim gönderildi: {platform} @{username}")
-                        tracked_accounts[platform].discard(username)
-                        active_streak.pop(key, None)
-                        save_tracked_accounts()
+                        if active_streak.get(key, 0) >= CONFIRMATIONS:
+                            msg = (
+                                "🎉 <b>MÜJDE! HESAP AÇILDI</b> 🎉\n\n"
+                                f"Platform: <b>{html.escape(platform.upper())}</b>\n"
+                                f"Kullanıcı Adı: <code>@{html.escape(username)}</code>\n\n"
+                                "Hesap tekrar aktif duruma geldi!"
+                            )
+                            await app.bot.send_message(
+                                chat_id=MY_CHAT_ID, text=msg, parse_mode=ParseMode.HTML
+                            )
+                            logging.info(f"Açılma bildirimi gönderildi: {platform} @{username}")
+                            tracked_accounts[platform].discard(username)
+                            active_streak.pop(key, None)
+                            save_tracked_accounts()
+
+                    # --- 2) BAN TAKİBİ (açık hesap banlandı mı?) ---
+                    if username in ban_watch[platform]:
+                        if status == BANNED:
+                            ban_streak[key] = ban_streak.get(key, 0) + 1
+                        elif status == ACTIVE:
+                            ban_streak[key] = 0
+
+                        if ban_streak.get(key, 0) >= BAN_CONFIRMATIONS:
+                            msg = (
+                                "🚫 <b>HESAP BANLANDI!</b> 🚫\n\n"
+                                f"Platform: <b>{html.escape(platform.upper())}</b>\n"
+                                f"Kullanıcı Adı: <code>@{html.escape(username)}</code>\n\n"
+                                "Bu hesap banlandı / erişilemez durumda."
+                            )
+                            if AUTO_TRACK_AFTER_BAN:
+                                msg += "\n\n🔁 Hesap otomatik olarak <b>açılış takibine</b> alındı."
+                            await app.bot.send_message(
+                                chat_id=MY_CHAT_ID, text=msg, parse_mode=ParseMode.HTML
+                            )
+                            logging.info(f"Ban bildirimi gönderildi: {platform} @{username}")
+                            ban_watch[platform].discard(username)
+                            ban_streak.pop(key, None)
+                            if AUTO_TRACK_AFTER_BAN:
+                                tracked_accounts[platform].add(username)
+                                active_streak.pop(key, None)
+                            save_tracked_accounts()
                 except Exception as e:
                     logging.error(f"Döngü hatası ({platform} @{username}): {e}")
 
@@ -517,6 +565,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<code>/sil instagram kullanıcı_adı</code>\n"
         "<code>/kontrol instagram kullanıcı_adı</code> - anlık durum\n"
         "<code>/liste</code> - takip listesi\n\n"
+        "<b>Ban takibi (açık hesap banlanırsa haber verir)</b>\n"
+        "<code>/banekle instagram kullanıcı_adı</code>\n"
+        "<code>/banekle tiktok kullanıcı_adı</code>\n"
+        "<code>/bansil instagram kullanıcı_adı</code>\n\n"
         "<b>Proxy komutları</b>\n"
         "<code>/proxyekle host:port</code>\n"
         "<code>/proxyekle host:port:kullanıcı:şifre</code>\n"
@@ -552,6 +604,8 @@ async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     tracked_accounts[platform].add(username)
+    ban_watch[platform].discard(username)
+    ban_streak.pop((platform, username), None)
     active_streak.pop((platform, username), None)
     save_tracked_accounts()
 
@@ -614,18 +668,86 @@ async def check_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def add_ban_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+
+    platform, username = parse_args(context)
+    if not platform:
+        await update.message.reply_text(
+            "Kullanım: <code>/banekle instagram kullanıcı_adı</code> veya "
+            "<code>/banekle tiktok kullanıcı_adı</code>\n\n"
+            "Hesap banlanırsa size bildirim gelir.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status = await check_with_rotation(platform, username)
+    if status == BANNED:
+        await update.message.reply_text(
+            f"⚠️ <code>@{html.escape(username)}</code> şu an zaten kapalı/banlı görünüyor.\n"
+            "Açılınca haber almak için <code>/ekle</code> komutunu kullanın.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    key = (platform, username)
+    ban_watch[platform].add(username)
+    tracked_accounts[platform].discard(username)
+    ban_streak.pop(key, None)
+    active_streak.pop(key, None)
+    save_tracked_accounts()
+
+    extra = ""
+    if status == UNKNOWN:
+        extra = "\n\n⚠️ Hesabın şu anki durumu doğrulanamadı; takip yine de başladı."
+
+    await update.message.reply_text(
+        f"👁️ <b>{html.escape(platform.capitalize())}</b> hesabı <code>@{html.escape(username)}</code> "
+        f"ban takibine alındı.\nŞu anki durum: {STATUS_TEXT[status]}{extra}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def remove_ban_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+
+    platform, username = parse_args(context)
+    if not platform:
+        await update.message.reply_text(
+            "Kullanım: <code>/bansil instagram kullanıcı_adı</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    ban_watch[platform].discard(username)
+    ban_streak.pop((platform, username), None)
+    save_tracked_accounts()
+    await update.message.reply_text(
+        f"🗑️ <b>{html.escape(platform.capitalize())}</b> hesabı <code>@{html.escape(username)}</code> "
+        "ban takibinden çıkarıldı.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def list_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         return
 
     ig_list = ", ".join(sorted(tracked_accounts["instagram"])) or "Yok"
     tt_list = ", ".join(sorted(tracked_accounts["tiktok"])) or "Yok"
+    ig_ban = ", ".join(sorted(ban_watch["instagram"])) or "Yok"
+    tt_ban = ", ".join(sorted(ban_watch["tiktok"])) or "Yok"
     proxy_info = f"{len(proxy_list)} adet" if proxy_list else "Yok (doğrudan bağlantı)"
 
     msg = (
         "📋 <b>Takip Edilen Yasaklı Hesaplar (3 Dk Periyot):</b>\n\n"
         f"📸 <b>Instagram:</b> {html.escape(ig_list)}\n"
         f"🎵 <b>TikTok:</b> {html.escape(tt_list)}\n\n"
+        "👁️ <b>Ban Takibi (açık hesaplar):</b>\n"
+        f"📸 <b>Instagram:</b> {html.escape(ig_ban)}\n"
+        f"🎵 <b>TikTok:</b> {html.escape(tt_ban)}\n\n"
         f"🌐 <b>Proxy:</b> {proxy_info}"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
@@ -815,6 +937,8 @@ async def main() -> None:
     application.add_handler(CommandHandler("sil", remove_account))
     application.add_handler(CommandHandler("kontrol", check_now))
     application.add_handler(CommandHandler("liste", list_accounts))
+    application.add_handler(CommandHandler("banekle", add_ban_watch))
+    application.add_handler(CommandHandler("bansil", remove_ban_watch))
     application.add_handler(CommandHandler("proxyekle", add_proxy))
     application.add_handler(CommandHandler("proxysil", remove_proxy))
     application.add_handler(CommandHandler("proxyliste", list_proxies))
